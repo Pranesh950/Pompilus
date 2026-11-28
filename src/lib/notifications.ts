@@ -44,12 +44,19 @@ async function writeReminderMap(uid: string, map: Record<string, string[]>): Pro
 
 export async function configureNotificationChannel(): Promise<void> {
   if (Platform.OS !== 'android') return;
-  await Notifications.setNotificationChannelAsync('default', {
-    name: 'Event reminders',
-    importance: Notifications.AndroidImportance.DEFAULT,
-    vibrationPattern: [0, 250, 250, 250],
-    lightColor: colors.accent,
-  });
+  try {
+    await Notifications.setNotificationChannelAsync('default', {
+      name: 'Event reminders',
+      importance: Notifications.AndroidImportance.DEFAULT,
+      vibrationPattern: [0, 250, 250, 250],
+      lightColor: colors.accent,
+    });
+  } catch (error) {
+    // Expo Go on Android currently rejects every channel call with a native
+    // NullPointerException (expo/expo#53907). That is a client bug, not a
+    // configuration one: never let it crash the app or block permissions.
+    console.warn('Could not configure the Android notification channel', error);
+  }
 }
 
 export async function ensureNotificationPermission(): Promise<boolean> {
