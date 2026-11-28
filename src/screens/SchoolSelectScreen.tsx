@@ -78,7 +78,7 @@ export function SchoolSelectScreen() {
 
     try {
       await sendSignInLink(value, picked);
-      setInfo('Link sent. Open it on this phone to finish signing in.');
+      setInfo('Link sent. Open it on any device — this phone signs in while the app is open.');
     } catch {
       // The error is shown from the auth context.
     }
@@ -185,8 +185,9 @@ export function SchoolSelectScreen() {
             <View style={styles.card}>
               <Text style={styles.cardTitle}>Check your email</Text>
               <Text style={styles.cardBody}>
-                We sent a one-time sign-in link to {pendingEmail}. Open it on this phone — the link
-                works once and expires in about an hour.
+                We sent a one-time sign-in link to {pendingEmail}. Open it on this phone — or on a
+                laptop — and this phone signs in by itself. The link works once and expires in
+                about an hour.
               </Text>
 
               <Text style={styles.cardBody}>

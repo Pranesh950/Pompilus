@@ -22,25 +22,93 @@
         color: #111111;
         font-weight: 700;
       }
+      #status {
+        max-width: 32rem;
+        line-height: 1.5;
+      }
     </style>
   </head>
   <body>
     <p id="status">Opening Pompilus…</p>
 
     <script>
-      // Firebase redirects here with the one-time oobCode. Hand the whole query
-      // (search or hash) to the app's custom scheme; the app completes sign-in.
+      // Firebase sends the link here with the one-time oobCode. The app also
+      // adds ?sessionId=... to this URL: when it is present the page relays the
+      // code to the phone that requested the link (whatever device opened it),
+      // and the app signs in from Firestore.
       var query = (window.location.search || '').replace(/^\?/, '');
       var hash = (window.location.hash || '').replace(/^#/, '');
       var combined = [query, hash].filter(Boolean).join('&');
+
+      function param(name) {
+        // The leading '&' lets the first parameter match like the rest.
+        var match = ('&' + combined).match(new RegExp('[?&#]' + name + '=([^&#]*)'));
+        if (!match) return '';
+        // A continue URL that already had a query can be joined with another
+        // '?', gluing the next parameter onto this value.
+        return decodeURIComponent(match[1].split('?')[0]);
+      }
+
+      var status = document.getElementById('status');
+      var oobCode = param('oobCode');
+      // Firebase appends its own apiKey param to this redirect; the Firestore
+      // REST API needs it for a rules-gated write.
+      var apiKey = param('apiKey');
+      var sessionId = param('sessionId').replace(/[^A-Za-z0-9-]/g, '');
+
       var appUrl = 'pompilus://auth' + (combined ? '?' + combined : '');
 
-      window.location.replace(appUrl);
+      function offerAppLink(message) {
+        status.innerHTML =
+          message + ' <a href="' + appUrl + '">Open Pompilus on this phone</a>.';
+      }
 
-      setTimeout(function () {
-        document.getElementById('status').innerHTML =
-          'If Pompilus did not open, <a href="' + appUrl + '">tap here to finish signing in</a>.';
-      }, 1500);
+      function relay() {
+        var projectId = window.location.hostname.split('.')[0];
+        var url =
+          'https://firestore.googleapis.com/v1/projects/' +
+          encodeURIComponent(projectId) +
+          '/databases/(default)/documents/authHandoffs?documentId=' +
+          encodeURIComponent(sessionId) +
+          '&key=' +
+          encodeURIComponent(apiKey);
+
+        return fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fields: {
+              oobCode: { stringValue: oobCode },
+              createdAt: { timestampValue: new Date().toISOString() },
+            },
+          }),
+        }).then(function (response) {
+          if (!response.ok) throw new Error('handoff failed: ' + response.status);
+        });
+      }
+
+      if (oobCode && sessionId && apiKey) {
+        status.textContent = 'Signing in your phone…';
+
+        relay().then(
+          function () {
+            status.innerHTML =
+              '<strong>Your phone is signed in.</strong> Open Pompilus there — you can close this tab.';
+          },
+          function () {
+            offerAppLink(
+              'Could not reach Pompilus to sign in your phone. Copy the link from the email and paste it into the app, or',
+            );
+          },
+        );
+      } else {
+        // Older links (no session id): hand the query to the app's scheme.
+        window.location.replace(appUrl);
+
+        setTimeout(function () {
+          offerAppLink('If Pompilus did not open,');
+        }, 1500);
+      }
     </script>
   </body>
 </html>

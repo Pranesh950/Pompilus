@@ -8,11 +8,22 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { deleteDoc, doc, onSnapshot } from 'firebase/firestore';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 
-import { normalizeEmailLink } from '../lib/authLink';
+import { normalizeEmailLink, withHandoffParams } from '../lib/authLink';
 import { AUTH_LINK_URL, isDemoMode } from '../lib/env';
-import { auth } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
+import { createHandoffId, HANDOFF_COLLECTION } from '../lib/handoff';
 import { displayNameFromEmail, errorMessage, isSchoolEmail, normalizeEmail } from '../lib/util';
 import { demoLoadSession, demoSignIn, demoSignOut } from '../services/demoStore';
 import { fetchSchool, subscribeSchools } from '../services/schools';
@@ -21,6 +32,7 @@ import type { School, UserProfile } from '../types';
 
 const SELECTED_SCHOOL_KEY = 'novi:selectedSchoolId';
 const PENDING_EMAIL_KEY = 'novi:pendingSignInEmail';
+const HANDOFF_ID_KEY = 'novi:linkHandoffId';
 
 const IOS_BUNDLE_ID = 'com.novievents.app';
 const ANDROID_PACKAGE = 'com.novievents.app';
@@ -81,8 +93,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [schoolsLoading, setSchoolsLoading] = useState(true);
   const [selectedSchoolId, setSelectedSchoolId] = useState<string | null>(null);
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
+  const [handoffId, setHandoffId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Mirrors state for callbacks that must not re-subscribe on every change.
+  const handoffIdRef = useRef<string | null>(null);
+  const consumingHandoffRef = useRef(false);
 
   useEffect(
     () =>
@@ -100,6 +117,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     AsyncStorage.getItem(PENDING_EMAIL_KEY)
       .then((value) => {
         if (value) setPendingEmail(value);
+      })
+      .catch(() => undefined);
+    AsyncStorage.getItem(HANDOFF_ID_KEY)
+      .then((value) => {
+        if (value) {
+          handoffIdRef.current = value;
+          setHandoffId(value);
+        }
       })
       .catch(() => undefined);
   }, []);
@@ -123,6 +148,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const rememberSchool = useCallback(async (schoolId: string) => {
     setSelectedSchoolId(schoolId);
     await AsyncStorage.setItem(SELECTED_SCHOOL_KEY, schoolId);
+  }, []);
+
+  /**
+   * Drops the pending cross-device handoff: forgets the id locally and removes
+   * the relayed code from Firestore so it cannot be picked up twice.
+   */
+  const discardHandoff = useCallback(async () => {
+    const id = handoffIdRef.current;
+    handoffIdRef.current = null;
+    setHandoffId(null);
+    await AsyncStorage.removeItem(HANDOFF_ID_KEY).catch(() => undefined);
+    if (id && !isDemoMode) {
+      await deleteDoc(doc(db, HANDOFF_COLLECTION, id)).catch(() => undefined);
+    }
   }, []);
 
   /**
@@ -164,9 +203,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setPendingEmail(null);
       await AsyncStorage.removeItem(PENDING_EMAIL_KEY);
       await rememberSchool(school.id);
+      await discardHandoff();
       return loaded;
     },
-    [rememberSchool],
+    [discardHandoff, rememberSchool],
   );
 
   /**
@@ -175,8 +215,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    * Novi High.
    */
   const requestLink = useCallback(async (email: string, school: School) => {
+    const handoff = createHandoffId();
+    const previous = handoffIdRef.current;
+
+    handoffIdRef.current = handoff;
+    setHandoffId(handoff);
+    await AsyncStorage.setItem(HANDOFF_ID_KEY, handoff);
+    if (previous && previous !== handoff && !isDemoMode) {
+      void deleteDoc(doc(db, HANDOFF_COLLECTION, previous)).catch(() => undefined);
+    }
+
     await sendSignInLinkToEmail(auth, email, {
-      url: AUTH_LINK_URL,
+      // The session id lets the hosted page relay the code to this phone when
+      // the link is opened somewhere else, like a laptop.
+      url: withHandoffParams(AUTH_LINK_URL, handoff),
       handleCodeInApp: true,
       iOS: { bundleId: IOS_BUNDLE_ID },
       android: {
@@ -243,8 +295,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await AsyncStorage.removeItem(PENDING_EMAIL_KEY);
     setPendingEmail(null);
     setError(null);
+    await discardHandoff();
     if (!isDemoMode) await signOut(auth);
-  }, []);
+  }, [discardHandoff]);
 
   /**
    * Completes sign-in from a link or code. Called both by the deep-link
@@ -277,6 +330,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await signInWithEmailLink(auth, email, url);
       await AsyncStorage.removeItem(PENDING_EMAIL_KEY);
       setPendingEmail(null);
+      await discardHandoff();
       // onAuthStateChanged opens the session once the link sign-in succeeds.
       return true;
     } catch (linkError) {
@@ -285,7 +339,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [discardHandoff]);
 
   const completeSignInWithLink = useCallback(
     (link: string) => finishSignIn(link),
@@ -308,6 +362,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     return () => subscription.remove();
   }, [finishSignIn]);
+
+  /**
+   * Cross-device handoff: while a link is pending, watch the relay document the
+   * hosted page writes when the link is opened anywhere (a laptop, a second
+   * phone). The code is single-use, so it is consumed once and the document is
+   * deleted. Works only while the app is running; a closed app picks it up on
+   * next launch because the id is kept in AsyncStorage.
+   */
+  useEffect(() => {
+    if (isDemoMode || !handoffId || !pendingEmail) return;
+
+    const handoffRef = doc(db, HANDOFF_COLLECTION, handoffId);
+
+    const unsubscribe = onSnapshot(
+      handoffRef,
+      (snapshot) => {
+        const code = snapshot.data()?.oobCode;
+        if (!snapshot.exists() || typeof code !== 'string' || !code) return;
+        if (consumingHandoffRef.current) return;
+
+        consumingHandoffRef.current = true;
+        void (async () => {
+          try {
+            // The deep link may have already signed this phone in.
+            if (auth.currentUser?.emailVerified) {
+              await discardHandoff();
+              return;
+            }
+
+            const link = normalizeEmailLink(code);
+            if (link) await finishSignIn(link);
+          } finally {
+            consumingHandoffRef.current = false;
+          }
+        })();
+      },
+      () => undefined,
+    );
+
+    return unsubscribe;
+  }, [discardHandoff, finishSignIn, handoffId, pendingEmail]);
 
   useEffect(() => {
     if (isDemoMode) return;
@@ -368,7 +463,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setProfile(null);
     setFirebaseUser(null);
     setError(null);
-  }, []);
+    await discardHandoff();
+  }, [discardHandoff]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

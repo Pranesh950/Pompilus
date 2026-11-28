@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { compareEvents, combineDateTime, formatTime, formatTimeRange } from './date';
-import { normalizeEmailLink } from './authLink';
+import { normalizeEmailLink, withHandoffParams } from './authLink';
 import { displayNameFromEmail,
   emailMatchesDomain,
   isSchoolEmail,
@@ -37,6 +37,17 @@ test('pasted sign-in links and bare codes normalize for the SDK', () => {
   assert.equal(normalizeEmailLink(`pompilus://auth?mode=signIn&oobCode=${code}`), expected);
   assert.equal(normalizeEmailLink(''), null);
   assert.equal(normalizeEmailLink('   '), null);
+});
+
+test('handoff session ids append to the hosted page URL', () => {
+  assert.equal(
+    withHandoffParams('https://isef-d2def.web.app/auth.html', 'abc-123'),
+    'https://isef-d2def.web.app/auth.html?sessionId=abc-123',
+  );
+  assert.equal(
+    withHandoffParams('https://isef-d2def.web.app/auth.html?x=1', 'abc 123'),
+    'https://isef-d2def.web.app/auth.html?x=1&sessionId=abc%20123',
+  );
 });
 
 test('Novi High only accepts @stu.novik12.org addresses', () => {

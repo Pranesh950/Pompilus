@@ -19,3 +19,13 @@ export function normalizeEmailLink(input: string): string | null {
 function buildLink(code: string): string {
   return `pompilus://auth?mode=signIn&oobCode=${encodeURIComponent(code)}`;
 }
+
+/**
+ * Adds the handoff session id to the hosted page URL. When the link is opened
+ * on another device, that page writes the one-time code to Firestore under this
+ * id so the phone that asked for the link can finish signing in.
+ */
+export function withHandoffParams(url: string, sessionId: string): string {
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}sessionId=${encodeURIComponent(sessionId)}`;
+}

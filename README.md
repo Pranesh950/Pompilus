@@ -87,11 +87,13 @@ npm run typecheck  # tsc --noEmit
 ### School emails and one-time links
 
 - Students pick Novi High School, enter their `@stu.novik12.org` address, and request a link. Firebase emails a **one-time** sign-in link; opening it signs them in. No password exists, and the link is not reusable.
-- The link lands on `public/auth.html` on Firebase Hosting, which hands the `oobCode` back to the app's `pompilus://auth` scheme. The app completes `signInWithEmailLink` and opens the session. Links expire after about an hour (configurable in the console).
+- The link lands on `public/auth.html` on Firebase Hosting. Because each link carries a random handoff session id, that page can hand the `oobCode` to the phone that requested it even when the link is opened on a laptop: it writes `authHandoffs/<sessionId>` in Firestore, the phone (app open on "Check your email") is listening, completes `signInWithEmailLink`, and deletes the document. Links expire after about an hour (configurable in the console).
+- Opening the link in a browser on the same phone still works — the page still falls back to the `pompilus://auth` scheme for links without a session id.
+- The handoff only fires while the app is running. If it was closed, the next launch picks up the relayed code from the id stored on the device.
 - Sessions persist on the device. A reinstall, new phone, or sign-out means requesting a new link — there is no permanent credential.
 - The domain gate runs three times: before sending the link, when the profile is created, and in Firestore rules. For Novi High it is a hard suffix check for `@stu.novik12.org`, independent of the school document.
-- Deploy the redirect page once per project: `npx firebase-tools deploy --only hosting`, and set `EXPO_PUBLIC_AUTH_LINK_URL` to `https://<project>.web.app/auth.html`.
-- To test, use a real school inbox on the phone that requested the link. Opening the link on a desktop cannot complete the phone session.
+- Deploy both halves once per project: `npm run rules:deploy` (the `authHandoffs` rule) and `npx firebase-tools deploy --only hosting` (the redirect page), and set `EXPO_PUBLIC_AUTH_LINK_URL` to `https://<project>.web.app/auth.html`.
+- To test, request a link on the phone, then open it on a laptop. The tab should say the phone is signed in, and the app should move past "Check your email" on its own.
 
 ## 3. Seed the school and events
 

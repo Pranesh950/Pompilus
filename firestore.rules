@@ -124,6 +124,26 @@ service cloud.firestore {
       );
     }
 
+    // --- email-link handoff --------------------------------------------------
+
+    // When a one-time sign-in link is opened on another device, the hosted
+    // page writes the oobCode here so the phone that requested it can finish
+    // signing in. The page is not signed in, so create is open, but limited to
+    // a doc id that came out of a random 128-bit session id in the link and to
+    // exactly {oobCode, createdAt}. Codes are single-use and expire in an hour;
+    // the phone deletes the document as soon as it consumes it.
+    match /authHandoffs/{sessionId} {
+      allow create: if request.auth == null
+        && sessionId.size() >= 16
+        && request.resource.data.keys().hasOnly(['oobCode', 'createdAt'])
+        && request.resource.data.oobCode is string
+        && request.resource.data.oobCode.size() > 10
+        && request.resource.data.oobCode.size() < 2048;
+      allow get: if true;
+      allow delete: if true;
+      allow list, update: if false;
+    }
+
     // --- push tokens ---------------------------------------------------------
 
     match /pushTokens/{uid} {
