@@ -8,7 +8,8 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { deleteDoc, doc, onSnapshot } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc } from 'firebase/firestore';
+import { AppState } from 'react-native';
 import {
   createContext,
   useCallback,
@@ -225,18 +226,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       void deleteDoc(doc(db, HANDOFF_COLLECTION, previous)).catch(() => undefined);
     }
 
-    await sendSignInLinkToEmail(auth, email, {
-      // The session id lets the hosted page relay the code to this phone when
-      // the link is opened somewhere else, like a laptop.
-      url: withHandoffParams(AUTH_LINK_URL, handoff),
-      handleCodeInApp: true,
-      iOS: { bundleId: IOS_BUNDLE_ID },
-      android: {
-        packageName: ANDROID_PACKAGE,
-        installApp: true,
-        minimumVersion: '1',
-      },
-    });
+    try {
+      await sendSignInLinkToEmail(auth, email, {
+        // The session id lets the hosted page relay the code to this phone when
+        // the link is opened somewhere else, like a laptop.
+        url: withHandoffParams(AUTH_LINK_URL, handoff),
+        handleCodeInApp: true,
+        iOS: { bundleId: IOS_BUNDLE_ID },
+        android: {
+          packageName: ANDROID_PACKAGE,
+          installApp: true,
+          minimumVersion: '1',
+        },
+      });
+    } catch (sendError) {
+      // Nothing is waiting on this id, so do not leave it behind.
+      handoffIdRef.current = null;
+      setHandoffId(null);
+      await AsyncStorage.removeItem(HANDOFF_ID_KEY).catch(() => undefined);
+      throw sendError;
+    }
 
     await AsyncStorage.setItem(PENDING_EMAIL_KEY, email);
     setPendingEmail(email);
@@ -364,45 +373,65 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [finishSignIn]);
 
   /**
-   * Cross-device handoff: while a link is pending, watch the relay document the
-   * hosted page writes when the link is opened anywhere (a laptop, a second
-   * phone). The code is single-use, so it is consumed once and the document is
-   * deleted. Works only while the app is running; a closed app picks it up on
-   * next launch because the id is kept in AsyncStorage.
+   * Reads the relay document once and, if another device already opened the
+   * link, finishes sign-in with the code the hosted page left there.
+   */
+  const consumeHandoff = useCallback(async () => {
+    const id = handoffIdRef.current;
+    if (isDemoMode || !id || consumingHandoffRef.current) return;
+    // A deep link on this same phone may have signed us in already.
+    if (auth.currentUser?.emailVerified) return;
+
+    consumingHandoffRef.current = true;
+    try {
+      const snapshot = await getDoc(doc(db, HANDOFF_COLLECTION, id));
+      const code = snapshot.data()?.oobCode;
+      if (!snapshot.exists() || typeof code !== 'string' || !code) return;
+
+      const link = normalizeEmailLink(code);
+      if (link) await finishSignIn(link);
+    } catch (handoffError) {
+      console.warn('Could not check the sign-in handoff', handoffError);
+    } finally {
+      consumingHandoffRef.current = false;
+    }
+  }, [finishSignIn]);
+
+  /**
+   * Cross-device handoff: while a link is pending, poll the relay document that
+   * the hosted page writes when the link is opened on any device. Polling sits
+   * alongside a foreground check on purpose — a snapshot listener alone goes
+   * quiet when Android suspends the JS thread, and a read every two seconds is
+   * cheap while the student is sitting on "Check your email".
+   *
+   * The code is single-use, so it is consumed once and the document deleted.
+   * The id is kept in AsyncStorage, so a link opened while the app was closed
+   * is picked up by the first poll after launch.
    */
   useEffect(() => {
     if (isDemoMode || !handoffId || !pendingEmail) return;
 
-    const handoffRef = doc(db, HANDOFF_COLLECTION, handoffId);
+    let stopped = false;
+    const check = () => {
+      if (!stopped) void consumeHandoff();
+    };
 
-    const unsubscribe = onSnapshot(
-      handoffRef,
-      (snapshot) => {
-        const code = snapshot.data()?.oobCode;
-        if (!snapshot.exists() || typeof code !== 'string' || !code) return;
-        if (consumingHandoffRef.current) return;
+    check();
 
-        consumingHandoffRef.current = true;
-        void (async () => {
-          try {
-            // The deep link may have already signed this phone in.
-            if (auth.currentUser?.emailVerified) {
-              await discardHandoff();
-              return;
-            }
+    const interval = setInterval(check, 2000);
+    // Links expire in about an hour; stop polling well before that.
+    const stopPolling = setTimeout(() => clearInterval(interval), 20 * 60 * 1000);
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') check();
+    });
 
-            const link = normalizeEmailLink(code);
-            if (link) await finishSignIn(link);
-          } finally {
-            consumingHandoffRef.current = false;
-          }
-        })();
-      },
-      () => undefined,
-    );
-
-    return unsubscribe;
-  }, [discardHandoff, finishSignIn, handoffId, pendingEmail]);
+    return () => {
+      stopped = true;
+      clearInterval(interval);
+      clearTimeout(stopPolling);
+      appState.remove();
+    };
+  }, [consumeHandoff, handoffId, pendingEmail]);
 
   useEffect(() => {
     if (isDemoMode) return;

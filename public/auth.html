@@ -101,6 +101,13 @@
             );
           },
         );
+      } else if (oobCode) {
+        // An app version that predates the handoff sent this link. Nothing was
+        // stored for a phone to pick up, so say so instead of failing silently.
+        status.innerHTML =
+          '<strong>This link came from an older version of Pompilus.</strong> Copy it from the email and paste it into the app on your phone, or <a href="' +
+          appUrl +
+          '">open Pompilus here</a>.';
       } else {
         // Older links (no session id): hand the query to the app's scheme.
         window.location.replace(appUrl);
