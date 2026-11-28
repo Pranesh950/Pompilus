@@ -1,0 +1,40 @@
+name: Sync school calendar
+
+# Pulls the Novi High School calendar feed and writes it to Firestore. The app
+# reads the `events` collection live, so new entries appear without a release.
+
+on:
+  schedule:
+    # Mondays, 13:00 UTC (8am in Novi during EST, 9am during EDT).
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-school-calendar
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Sync Novi High calendar to Firestore
+        env:
+          # Project settings > Service accounts > Generate new private key,
+          # pasted whole into the repository secret.
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID || 'isef-d2def' }}
+          CALENDAR_FEED_URL: https://hs.novi.k12.mi.us/calendar/calendar_350.ics
+        run: npm run sync:calendar

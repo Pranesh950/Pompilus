@@ -1,0 +1,142 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- helpers -------------------------------------------------------------
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    // A member is a signed-in user whose profile email still matches the
+    // Google account. The profile can only be created when the email domain
+    // matches the selected school's domain, so no profile => no data access.
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isMember() {
+      return signedIn() && profile().email == request.auth.token.email;
+    }
+
+    function isAdmin() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function accepted(a, b) {
+      return exists(/databases/$(database)/documents/follows/$(a + '_' + b))
+        && get(/databases/$(database)/documents/follows/$(a + '_' + b)).data.status == 'accepted';
+    }
+
+    function isAcceptedFriend(otherUid) {
+      return accepted(request.auth.uid, otherUid) || accepted(otherUid, request.auth.uid);
+    }
+
+    // --- schools -------------------------------------------------------------
+
+    // Public: a user picks their school before signing in, and the school's
+    // domain drives the email verification gate.
+    match /schools/{schoolId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // --- users ---------------------------------------------------------------
+
+    match /users/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || isMember());
+      allow list: if isMember();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.email.split('@')[1]
+          == get(/databases/$(database)/documents/schools/$(request.resource.data.schoolId)).data.domain
+        // Belt and suspenders: Novi High profiles must be @stu.novik12.org even
+        // if the school document were ever changed.
+        && (request.resource.data.schoolId != 'novi-high'
+          || request.resource.data.email.matches('.*@stu[.]novik12[.]org$'));
+      allow update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.schoolId == resource.data.schoolId
+        && request.resource.data.uid == resource.data.uid;
+      allow delete: if false;
+    }
+
+    // --- events --------------------------------------------------------------
+
+    match /events/{eventId} {
+      allow read: if isMember();
+      allow create: if isMember()
+        && isAdmin()
+        && request.resource.data.schoolId == profile().schoolId
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.date is string
+        && request.resource.data.hasFood is bool
+        && request.resource.data.category in ['Sports', 'School', 'Club'];
+      allow update, delete: if isMember() && isAdmin();
+    }
+
+    // --- rsvps ---------------------------------------------------------------
+
+    // rsvps/{eventId}_{uid}. Owner-only writes. Another user can read a single
+    // RSVP document only if an accepted follow exists in either direction;
+    // list queries are restricted to the caller's own RSVPs.
+    match /rsvps/{rsvpId} {
+      allow get: if isMember() && (
+        resource == null
+        || resource.data.userId == request.auth.uid
+        || isAcceptedFriend(resource.data.userId)
+      );
+      allow list: if isMember() && resource.data.userId == request.auth.uid;
+      allow create: if isMember()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.eventId is string
+        && rsvpId == request.resource.data.eventId + '_' + request.auth.uid;
+      allow delete: if isMember() && resource.data.userId == request.auth.uid;
+      allow update: if false;
+    }
+
+    // --- follows -------------------------------------------------------------
+
+    // follows/{fromUid}_{toUid}: created pending by the requester, answered by
+    // the recipient. No public user search, no school-wide directory.
+    match /follows/{followId} {
+      allow get, list: if isMember() && (
+        resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid
+      );
+      allow create: if isMember()
+        && request.resource.data.fromUid == request.auth.uid
+        && request.resource.data.toUid != request.auth.uid
+        && request.resource.data.status == 'pending'
+        && followId == request.auth.uid + '_' + request.resource.data.toUid;
+      allow update: if isMember()
+        && resource.data.toUid == request.auth.uid
+        && request.resource.data.fromUid == resource.data.fromUid
+        && request.resource.data.toUid == resource.data.toUid
+        && request.resource.data.status in ['accepted', 'declined'];
+      allow delete: if isMember() && (
+        resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid
+      );
+    }
+
+    // --- push tokens ---------------------------------------------------------
+
+    match /pushTokens/{uid} {
+      allow read, write: if isMember() && request.auth.uid == uid;
+    }
+
+    // --- admins --------------------------------------------------------------
+
+    // Seeded from the console or the seed script only; a member may check
+    // their own flag so the admin screen can warn before a failed write.
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+  }
+}
